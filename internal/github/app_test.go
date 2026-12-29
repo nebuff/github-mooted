@@ -164,6 +164,9 @@ func TestFetchEventsWithGitHubApp(t *testing.T) {
 		Now:                nowFn,
 	})
 	ctx := context.Background()
+	if err := client.CheckRepo(ctx, "octocat/Hello-World"); err != nil {
+		t.Fatalf("CheckRepo: %v", err)
+	}
 	for i := 0; i < 2; i++ {
 		page, err := client.FetchEvents(ctx, "octocat/Hello-World", "", 1)
 		if err != nil {
@@ -235,11 +238,70 @@ func TestFetchEventsGitHubAppNotInstalled(t *testing.T) {
 	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound {
 		t.Fatalf("error = %v, want wrapped HTTP 404", err)
 	}
+	if !errors.Is(err, ErrAppNotInstalled) {
+		t.Errorf("error = %v, want ErrAppNotInstalled", err)
+	}
 	if !strings.Contains(err.Error(), "not installed") {
 		t.Errorf("error = %q, want it to say the app is not installed", err)
 	}
 	if eventsCalls != 0 {
 		t.Errorf("eventsCalls = %d, want 0", eventsCalls)
+	}
+	if err := client.CheckRepo(context.Background(), "octocat/Hello-World"); !errors.Is(err, ErrAppNotInstalled) {
+		t.Errorf("CheckRepo error = %v, want ErrAppNotInstalled", err)
+	}
+}
+
+func TestGitHubAppInstallURL(t *testing.T) {
+	key, keyPEM := testAppKey(t)
+	app, err := NewAppAuth(AppAuthOptions{ClientID: "Iv1.test", PrivateKeyPEM: keyPEM})
+	if err != nil {
+		t.Fatalf("NewAppAuth: %v", err)
+	}
+	now := time.Date(2030, 5, 6, 7, 8, 9, 0, time.UTC)
+	appCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/app" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		appCalls++
+		if r.Method != http.MethodGet {
+			t.Errorf("app method = %s, want GET", r.Method)
+		}
+		if err := verifyAppJWT(r.Header.Get("Authorization"), "Iv1.test", &key.PublicKey, now); err != nil {
+			t.Errorf("app request JWT: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"slug":"mooted-github"}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{
+		BaseURL:            srv.URL,
+		App:                app,
+		UserAgent:          "github-watch-test",
+		MinRequestInterval: 0,
+		Now:                func() time.Time { return now },
+	})
+	want := "https://github.com/apps/mooted-github/installations/new"
+	for i := 0; i < 2; i++ {
+		got, err := client.AppInstallURL(context.Background())
+		if err != nil {
+			t.Fatalf("AppInstallURL %d: %v", i+1, err)
+		}
+		if got != want {
+			t.Errorf("AppInstallURL %d = %q, want %q", i+1, got, want)
+		}
+	}
+	if appCalls != 1 {
+		t.Errorf("appCalls = %d, want 1 cached call", appCalls)
+	}
+
+	plain := NewClient(Options{BaseURL: srv.URL, UserAgent: "github-watch-test", MinRequestInterval: 0})
+	if got, err := plain.AppInstallURL(context.Background()); err != nil || got != "" {
+		t.Errorf("AppInstallURL without app = %q, %v; want empty, nil", got, err)
 	}
 }
 

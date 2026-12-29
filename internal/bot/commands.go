@@ -8,8 +8,11 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nebuff/mooted-go"
+
+	"github.com/nebuff/github-watch/internal/github"
 )
 
 const (
@@ -22,10 +25,13 @@ const (
 /watchlist - List repositories watched in this channel.
 /help - Show this help.`
 
-	invalidRepoText = "Use owner/repo, for example octocat/Hello-World."
-	channelPickText = "Pick a text channel in this community."
-	watchSavedText  = "I could not save that watch. Please try again."
-	useInServerText = "Use this in a community channel."
+	invalidRepoText     = "Use owner/repo, for example octocat/Hello-World."
+	channelPickText     = "Pick a text channel in this community."
+	watchSavedText      = "I could not save that watch. Please try again."
+	useInServerText     = "Use this in a community channel."
+	repoCheckFailedText = "I could not check GitHub for that repository. Please try again."
+
+	watchCheckTimeout = 10 * time.Second
 )
 
 var errNotTextChannel = errors.New("not a text channel in this community")
@@ -262,6 +268,20 @@ func (b *Bot) handleModal(ctx context.Context, interaction *mooted.Interaction) 
 }
 
 func (b *Bot) addWatchAndReply(ctx context.Context, interaction *mooted.Interaction, communityID int64, channel *mooted.Channel, repo string) {
+	if b.gh != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, watchCheckTimeout)
+		err := b.gh.CheckRepo(checkCtx, repo)
+		cancel()
+		if err != nil {
+			if errors.Is(err, github.ErrAppNotInstalled) {
+				b.replyAppInstallRequired(ctx, interaction, repo)
+				return
+			}
+			b.log.Warn("GitHub repo check failed", "repo", repo, "err", err)
+			b.reply(ctx, interaction.ID, repoCheckFailedText)
+			return
+		}
+	}
 	added, err := b.store.AddWatch(communityID, channel.ID, repo, interactionUserID(interaction))
 	if err != nil {
 		b.log.Error("add watch", "repo", repo, "channel", channel.ID, "err", err)
@@ -277,6 +297,28 @@ func (b *Bot) addWatchAndReply(ctx context.Context, interaction *mooted.Interact
 	} else {
 		b.reply(ctx, interaction.ID, fmt.Sprintf("%s is already watched in %s.", repo, label))
 	}
+}
+
+func (b *Bot) replyAppInstallRequired(ctx context.Context, interaction *mooted.Interaction, repo string) {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok {
+		owner, name = repo, repo
+	}
+	installCtx, cancel := context.WithTimeout(ctx, watchCheckTimeout)
+	installURL, err := b.gh.AppInstallURL(installCtx)
+	cancel()
+	if err != nil || strings.TrimSpace(installURL) == "" {
+		if err != nil {
+			b.log.Warn("GitHub App install URL lookup failed", "err", err)
+		}
+		b.reply(ctx, interaction.ID, fmt.Sprintf(
+			"GitHub Watch requires its GitHub App installed on %s before it can watch this repository.\nInstall the app on the %s account and select %s. Ask the bot owner for the install link. Then run /watch %s again.",
+			repo, owner, name, repo))
+		return
+	}
+	b.reply(ctx, interaction.ID, fmt.Sprintf(
+		"GitHub Watch requires its GitHub App installed on %s before it can watch this repository.\nInstall the app on the %s account and select %s:\n%s\nThen run /watch %s again.",
+		repo, owner, name, installURL, repo))
 }
 
 func (b *Bot) channelFor(ctx context.Context, interaction *mooted.Interaction, communityID, channelID int64) (*mooted.Channel, error) {

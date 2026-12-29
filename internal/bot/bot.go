@@ -20,9 +20,11 @@ type API interface {
 	RespondWithModal(ctx context.Context, interactionID string, modal mooted.Modal) error
 }
 
-// GitHubAPI is the part of the GitHub client that the poller uses.
+// GitHubAPI is the part of the GitHub client that the bot uses.
 type GitHubAPI interface {
 	FetchEvents(ctx context.Context, repo, etag string, page int) (*github.Page, error)
+	CheckRepo(ctx context.Context, repo string) error
+	AppInstallURL(ctx context.Context) (string, error)
 }
 
 // Options configures a Bot.

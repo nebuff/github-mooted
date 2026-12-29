@@ -152,6 +152,25 @@ func NewClient(opts Options) *Client {
 	}
 }
 
+// CheckRepo checks that the configured GitHub App is installed on repo. It is
+// a no-op when GitHub App auth is not configured.
+func (c *Client) CheckRepo(ctx context.Context, repo string) error {
+	if c.app == nil {
+		return nil
+	}
+	_, err := c.app.installationForRepo(ctx, c, strings.TrimSpace(repo))
+	return err
+}
+
+// AppInstallURL returns the public install page for the configured GitHub App.
+// It returns an empty URL when GitHub App auth is not configured.
+func (c *Client) AppInstallURL(ctx context.Context) (string, error) {
+	if c.app == nil {
+		return "", nil
+	}
+	return c.app.installURL(ctx, c)
+}
+
 // FetchEvents reads one page of repository events, newest first. Page 1 sends
 // etag as If-None-Match and may return Page.NotModified. Other pages do not
 // send If-None-Match.

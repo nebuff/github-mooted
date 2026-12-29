@@ -22,6 +22,9 @@ import (
 
 const appTokenRefreshMargin = 5 * time.Minute
 
+// ErrAppNotInstalled marks a repository where the GitHub App is not installed.
+var ErrAppNotInstalled = errors.New("github: GitHub App is not installed")
+
 // AppAuthOptions configures GitHub App authentication.
 type AppAuthOptions struct {
 	// ClientID is the GitHub App client ID, used as the JWT issuer.
@@ -40,6 +43,7 @@ type AppAuth struct {
 	mu            sync.Mutex
 	installations map[string]int64
 	tokens        map[int64]installationToken
+	slug          string
 }
 
 type installationToken struct {
@@ -156,7 +160,7 @@ func (a *AppAuth) installationForRepo(ctx context.Context, c *Client, repo strin
 	if err := c.apiRequest(ctx, http.MethodGet, endpoint, jwt, nil, &payload); err != nil {
 		var httpErr *HTTPError
 		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
-			return 0, fmt.Errorf("github: GitHub App is not installed on %s: %w", repo, err)
+			return 0, fmt.Errorf("%w on %s: %w", ErrAppNotInstalled, repo, err)
 		}
 		return 0, fmt.Errorf("github: get GitHub App installation for %s: %w", repo, err)
 	}
@@ -168,6 +172,33 @@ func (a *AppAuth) installationForRepo(ctx context.Context, c *Client, repo strin
 	a.installations[key] = payload.ID
 	a.mu.Unlock()
 	return payload.ID, nil
+}
+
+func (a *AppAuth) installURL(ctx context.Context, c *Client) (string, error) {
+	a.mu.Lock()
+	slug := a.slug
+	a.mu.Unlock()
+	if slug == "" {
+		jwt, err := a.jwt(c.now())
+		if err != nil {
+			return "", err
+		}
+		endpoint := c.baseURL + "/app"
+		var payload struct {
+			Slug string `json:"slug"`
+		}
+		if err := c.apiRequest(ctx, http.MethodGet, endpoint, jwt, nil, &payload); err != nil {
+			return "", fmt.Errorf("github: get GitHub App info: %w", err)
+		}
+		slug = strings.TrimSpace(payload.Slug)
+		if slug == "" {
+			return "", errors.New("github: GitHub App response has no slug")
+		}
+		a.mu.Lock()
+		a.slug = slug
+		a.mu.Unlock()
+	}
+	return "https://github.com/apps/" + url.PathEscape(slug) + "/installations/new", nil
 }
 
 func (a *AppAuth) tokenForInstallation(ctx context.Context, c *Client, installationID int64) (string, error) {

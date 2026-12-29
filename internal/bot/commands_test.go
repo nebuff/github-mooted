@@ -3,14 +3,39 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/nebuff/mooted-go"
 
+	"github.com/nebuff/github-watch/internal/github"
 	"github.com/nebuff/github-watch/internal/store"
 )
+
+type fakeWatchGitHub struct {
+	checkErr        error
+	installURL      string
+	installErr      error
+	checkedRepos    []string
+	installURLCalls int
+}
+
+func (f *fakeWatchGitHub) FetchEvents(context.Context, string, string, int) (*github.Page, error) {
+	return nil, errors.New("unexpected FetchEvents call")
+}
+
+func (f *fakeWatchGitHub) CheckRepo(_ context.Context, repo string) error {
+	f.checkedRepos = append(f.checkedRepos, repo)
+	return f.checkErr
+}
+
+func (f *fakeWatchGitHub) AppInstallURL(context.Context) (string, error) {
+	f.installURLCalls++
+	return f.installURL, f.installErr
+}
 
 func addCommandTestChannels(api *fakeAPI) {
 	api.channels[100] = &mooted.Channel{ID: 100, CommunityID: 42, Name: "general", Kind: mooted.ChannelKindText}
@@ -21,13 +46,18 @@ func addCommandTestChannels(api *fakeAPI) {
 
 func newCommandTestBot(t *testing.T) (*Bot, *fakeAPI, *store.Store) {
 	t.Helper()
+	return newCommandTestBotWithGitHub(t, nil)
+}
+
+func newCommandTestBotWithGitHub(t *testing.T, gh GitHubAPI) (*Bot, *fakeAPI, *store.Store) {
+	t.Helper()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	api := newFakeAPI()
 	addCommandTestChannels(api)
-	b := New(api, st, nil, Options{Logger: discardLogger()})
+	b := New(api, st, gh, Options{Logger: discardLogger()})
 	return b, api, st
 }
 
@@ -208,6 +238,93 @@ func TestWatchCommandErrors(t *testing.T) {
 			}
 			checkWatch(t, st, 42, 100, nil)
 			checkWatch(t, st, 42, 200, nil)
+		})
+	}
+}
+
+func TestWatchCommandRequiresGitHubAppInstall(t *testing.T) {
+	gh := &fakeWatchGitHub{
+		checkErr:   fmt.Errorf("%w on octocat/hello-world: github: HTTP 404: Not Found", github.ErrAppNotInstalled),
+		installURL: "https://github.com/apps/mooted-github/installations/new",
+	}
+	b, api, st := newCommandTestBotWithGitHub(t, gh)
+	ctx := context.Background()
+	interaction := commandInteraction("watch", 42, 100, map[string]any{"repository": "OctoCat/Hello-World"})
+	if err := b.handleInteraction(ctx, interaction); err != nil {
+		t.Fatalf("handleInteraction: %v", err)
+	}
+	reply := lastReply(t, api)
+	want := "GitHub Watch requires its GitHub App installed on octocat/hello-world before it can watch this repository.\n" +
+		"Install the app on the octocat account and select hello-world:\n" +
+		"https://github.com/apps/mooted-github/installations/new\n" +
+		"Then run /watch octocat/hello-world again."
+	if reply.opts.Content != want || !reply.opts.Ephemeral {
+		t.Errorf("reply = %q, ephemeral=%v; want %q ephemeral", reply.opts.Content, reply.opts.Ephemeral, want)
+	}
+	checkWatch(t, st, 42, 100, nil)
+	if !reflect.DeepEqual(gh.checkedRepos, []string{"octocat/hello-world"}) {
+		t.Errorf("checked repos = %v, want [octocat/hello-world]", gh.checkedRepos)
+	}
+	if gh.installURLCalls != 1 {
+		t.Errorf("AppInstallURL calls = %d, want 1", gh.installURLCalls)
+	}
+}
+
+func TestWatchCommandAllowsInstalledRepo(t *testing.T) {
+	gh := &fakeWatchGitHub{}
+	b, api, st := newCommandTestBotWithGitHub(t, gh)
+	if err := b.handleInteraction(context.Background(), commandInteraction("watch", 42, 100, map[string]any{"repository": "OctoCat/Hello-World"})); err != nil {
+		t.Fatalf("handleInteraction: %v", err)
+	}
+	want := "Watching octocat/hello-world in #general. New events will post there."
+	if got := lastReply(t, api).opts.Content; got != want {
+		t.Errorf("reply = %q, want %q", got, want)
+	}
+	checkWatch(t, st, 42, 100, []string{"octocat/hello-world"})
+	if !reflect.DeepEqual(gh.checkedRepos, []string{"octocat/hello-world"}) {
+		t.Errorf("checked repos = %v, want [octocat/hello-world]", gh.checkedRepos)
+	}
+	if gh.installURLCalls != 0 {
+		t.Errorf("AppInstallURL calls = %d, want 0", gh.installURLCalls)
+	}
+}
+
+func TestWatchCommandGitHubCheckFailures(t *testing.T) {
+	tests := []struct {
+		name               string
+		gh                 *fakeWatchGitHub
+		want               string
+		wantInstallURLCall int
+	}{
+		{
+			name: "check error",
+			gh:   &fakeWatchGitHub{checkErr: errors.New("network down")},
+			want: repoCheckFailedText,
+		},
+		{
+			name: "install link error",
+			gh: &fakeWatchGitHub{
+				checkErr:   github.ErrAppNotInstalled,
+				installErr: errors.New("GitHub unavailable"),
+			},
+			want: "GitHub Watch requires its GitHub App installed on octocat/hello-world before it can watch this repository.\n" +
+				"Install the app on the octocat account and select hello-world. Ask the bot owner for the install link. Then run /watch octocat/hello-world again.",
+			wantInstallURLCall: 1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b, api, st := newCommandTestBotWithGitHub(t, tc.gh)
+			if err := b.handleInteraction(context.Background(), commandInteraction("watch", 42, 100, map[string]any{"repository": "octocat/hello-world"})); err != nil {
+				t.Fatalf("handleInteraction: %v", err)
+			}
+			if got := lastReply(t, api).opts.Content; got != tc.want {
+				t.Errorf("reply = %q, want %q", got, tc.want)
+			}
+			checkWatch(t, st, 42, 100, nil)
+			if tc.gh.installURLCalls != tc.wantInstallURLCall {
+				t.Errorf("AppInstallURL calls = %d, want %d", tc.gh.installURLCalls, tc.wantInstallURLCall)
+			}
 		})
 	}
 }
