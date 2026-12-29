@@ -38,6 +38,17 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	var appAuth *github.AppAuth
+	if cfg.GitHubApp != nil {
+		appAuth, err = github.NewAppAuth(github.AppAuthOptions{
+			ClientID:      cfg.GitHubApp.ClientID,
+			AppID:         cfg.GitHubApp.AppID,
+			PrivateKeyPEM: cfg.GitHubApp.PrivateKeyPEM,
+		})
+		if err != nil {
+			return fmt.Errorf("GitHub App auth: %w", err)
+		}
+	}
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
 		return err
@@ -61,17 +72,25 @@ func run(logger *slog.Logger) error {
 
 	gh := github.NewClient(github.Options{
 		Token:              cfg.GitHubToken,
+		App:                appAuth,
 		UserAgent:          userAgent,
-		MinRequestInterval: github.RecommendedRequestSpacing(cfg.GitHubToken != ""),
+		MinRequestInterval: github.RecommendedRequestSpacing(cfg.HasGitHubAuth()),
 	})
 	watchBot := bot.New(api, st, gh, bot.Options{
 		Logger:       logger,
 		PollInterval: cfg.PollInterval,
 	})
+	githubAuth := "none"
+	switch {
+	case appAuth != nil:
+		githubAuth = "app"
+	case cfg.GitHubToken != "":
+		githubAuth = "token"
+	}
 	logger.Info("starting GitHub Watch",
 		"bot", me.Username,
 		"poll_interval", cfg.PollInterval.String(),
-		"github_token", cfg.GitHubToken != "",
+		"github_auth", githubAuth,
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

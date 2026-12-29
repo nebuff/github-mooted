@@ -1,4 +1,4 @@
-// Package github reads repository events from the public GitHub REST API.
+// Package github reads repository events from the GitHub REST API.
 package github
 
 import (
@@ -34,6 +34,9 @@ type Options struct {
 	BaseURL string
 	// Token is an optional GitHub token. It is sent as a Bearer token.
 	Token string
+	// App enables GitHub App authentication. When set, Token is ignored for
+	// API requests and installation tokens are used instead.
+	App *AppAuth
 	// UserAgent is sent on every request. GitHub requires a non-empty value.
 	UserAgent string
 	// HTTPClient overrides the HTTP client.
@@ -49,6 +52,7 @@ type Options struct {
 type Client struct {
 	baseURL    string
 	token      string
+	app        *AppAuth
 	userAgent  string
 	httpClient *http.Client
 	minGap     time.Duration
@@ -108,8 +112,8 @@ func (e *HTTPError) Error() string {
 
 // RecommendedRequestSpacing returns a request spacing that keeps the client
 // under GitHub's hourly limit with a small safety margin.
-func RecommendedRequestSpacing(hasToken bool) time.Duration {
-	if hasToken {
+func RecommendedRequestSpacing(authenticated bool) time.Duration {
+	if authenticated {
 		return time.Hour / 4500
 	}
 	return time.Hour / 55
@@ -140,6 +144,7 @@ func NewClient(opts Options) *Client {
 	return &Client{
 		baseURL:    baseURL,
 		token:      strings.TrimSpace(opts.Token),
+		app:        opts.App,
 		userAgent:  userAgent,
 		httpClient: httpClient,
 		minGap:     minGap,
@@ -158,6 +163,14 @@ func (c *Client) FetchEvents(ctx context.Context, repo, etag string, page int) (
 	if page < 1 {
 		page = 1
 	}
+	authToken := c.token
+	if c.app != nil {
+		token, err := c.app.tokenForRepo(ctx, c, strings.TrimSpace(repo))
+		if err != nil {
+			return nil, err
+		}
+		authToken = token
+	}
 	if err := c.waitForSlot(ctx); err != nil {
 		return nil, err
 	}
@@ -174,12 +187,7 @@ func (c *Client) FetchEvents(ctx context.Context, repo, etag string, page int) (
 	if err != nil {
 		return nil, fmt.Errorf("github: build request: %w", err)
 	}
-	req.Header.Set("User-Agent", c.userAgent)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
+	c.setRequestHeaders(req, authToken)
 	if page == 1 && etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
@@ -217,25 +225,7 @@ func (c *Client) FetchEvents(ctx context.Context, repo, etag string, page int) (
 		return &Page{Events: events, ETag: resp.Header.Get("ETag")}, nil
 
 	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests:
-		body, _ := readLimited(resp.Body, maxErrorBodyBytes)
-		message := githubErrorMessage(body, resp.StatusCode)
-		retryAfter, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-		rateErr := &RateLimitError{
-			StatusCode:   resp.StatusCode,
-			Message:      message,
-			RetryAfter:   retryAfter,
-			ResetAt:      info.reset,
-			Remaining:    info.remaining,
-			HasRemaining: info.hasRemaining,
-		}
-		rateErr.RateLimited = resp.StatusCode == http.StatusTooManyRequests ||
-			hasRetryAfter ||
-			(info.hasRemaining && info.remaining == 0) ||
-			strings.Contains(strings.ToLower(message), "rate limit")
-		if rateErr.RateLimited {
-			c.extendCooldown(now, rateErr)
-		}
-		return nil, rateErr
+		return nil, c.rateLimitError(resp, now, info)
 
 	default:
 		body, _ := readLimited(resp.Body, maxErrorBodyBytes)
@@ -244,6 +234,89 @@ func (c *Client) FetchEvents(ctx context.Context, repo, etag string, page int) (
 			Message:    githubErrorMessage(body, resp.StatusCode),
 		}
 	}
+}
+
+func (c *Client) setRequestHeaders(req *http.Request, authToken string) {
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+authToken)
+	}
+}
+
+func (c *Client) apiRequest(ctx context.Context, method, endpoint, authToken string, body []byte, out any) error {
+	if err := c.waitForSlot(ctx); err != nil {
+		return err
+	}
+	var reader io.Reader
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return fmt.Errorf("github: build request: %w", err)
+	}
+	c.setRequestHeaders(req, authToken)
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("github: request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	now := c.now()
+	info := c.observeRateLimit(resp.Header, now)
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		data, err := readLimited(resp.Body, maxResponseBytes)
+		if err != nil {
+			return fmt.Errorf("github: read response: %w", err)
+		}
+		c.cooldownIfExhausted(now, info)
+		if out != nil && len(bytes.TrimSpace(data)) > 0 {
+			if err := json.Unmarshal(data, out); err != nil {
+				return fmt.Errorf("github: decode response: %w", err)
+			}
+		}
+		return nil
+	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests:
+		return c.rateLimitError(resp, now, info)
+	default:
+		data, _ := readLimited(resp.Body, maxErrorBodyBytes)
+		return &HTTPError{
+			StatusCode: resp.StatusCode,
+			Message:    githubErrorMessage(data, resp.StatusCode),
+		}
+	}
+}
+
+func (c *Client) rateLimitError(resp *http.Response, now time.Time, info rateHeaderInfo) *RateLimitError {
+	body, _ := readLimited(resp.Body, maxErrorBodyBytes)
+	message := githubErrorMessage(body, resp.StatusCode)
+	retryAfter, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	rateErr := &RateLimitError{
+		StatusCode:   resp.StatusCode,
+		Message:      message,
+		RetryAfter:   retryAfter,
+		ResetAt:      info.reset,
+		Remaining:    info.remaining,
+		HasRemaining: info.hasRemaining,
+	}
+	rateErr.RateLimited = resp.StatusCode == http.StatusTooManyRequests ||
+		hasRetryAfter ||
+		(info.hasRemaining && info.remaining == 0) ||
+		strings.Contains(strings.ToLower(message), "rate limit")
+	if rateErr.RateLimited {
+		c.extendCooldown(now, rateErr)
+	}
+	return rateErr
 }
 
 type rateHeaderInfo struct {

@@ -20,7 +20,7 @@ import (
 const (
 	// MinPollInterval is the shortest allowed delay between polls of one repo.
 	MinPollInterval = 60 * time.Second
-	// DefaultPollInterval is used when no GitHub token is configured.
+	// DefaultPollInterval is used when no GitHub authentication is configured.
 	DefaultPollInterval = 5 * time.Minute
 
 	maxEventPages = 10
